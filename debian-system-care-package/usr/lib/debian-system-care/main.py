@@ -7,7 +7,7 @@ import subprocess
 import threading
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib, Gdk
+from gi.repository import Gtk, GLib, Gdk, GdkPixbuf
 
 from updater import install_updates, refresh_package_lists
 from cleanup import (
@@ -18,6 +18,11 @@ from cleanup import (
 )
 
 from antivirus import scan_directory, stop_scan
+from settings import (
+    APP_NAME, APP_VERSION, APP_ICON_NAME, APP_ICON_FILE,
+    APP_TRAY_ICON_FILE, GITHUB_URL
+)
+from notifier import send_notification
 
 from firewall import (
     get_firewall_status,
@@ -30,10 +35,13 @@ class SystemCare:
 
     def __init__(self):
         self.window = Gtk.Window(
-            title="Debian System Care"
+            title=APP_NAME
         )
         self.window.set_default_size(760, 680)
+        if os.path.isfile(APP_ICON_FILE):
+            self.window.set_icon_from_file(APP_ICON_FILE)
         self.window.set_position(Gtk.WindowPosition.CENTER)
+        self.window.connect("delete-event", self.on_window_delete)
         self.window.connect("destroy", Gtk.main_quit)
 
         self.load_styles()
@@ -48,14 +56,17 @@ class SystemCare:
         # Header
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
-        header.set_title("Debian System Care")
+        header.set_title(APP_NAME)
         header.set_subtitle("System maintenance")
         self.window.set_titlebar(header)
 
-        app_icon = Gtk.Image.new_from_icon_name(
-            "system-software-update",
-            Gtk.IconSize.DIALOG
+        # Load the application logo at a fixed size. Gtk.Image.set_pixel_size()
+        # does not scale an image loaded from a file, so use a scaled pixbuf.
+        app_icon_pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+            APP_ICON_FILE, 36, 36, True
         )
+        app_icon = Gtk.Image.new_from_pixbuf(app_icon_pixbuf)
+        app_icon.set_valign(Gtk.Align.CENTER)
         header.pack_start(app_icon)
 
         menu_button = Gtk.MenuButton()
@@ -84,6 +95,17 @@ class SystemCare:
         menu.show_all()
         menu_button.set_popup(menu)
         header.pack_end(menu_button)
+
+        # Legacy GTK StatusIcon is still supported by XFCE's notification
+        # area. The icon is installed in the hicolor theme by the .deb.
+        # Use a dedicated transparent tray glyph by absolute path. This avoids
+        # missing-theme-icon placeholders (a blank square) in XFCE panels.
+        self.tray_icon = Gtk.StatusIcon.new_from_file(APP_TRAY_ICON_FILE)
+        self.tray_icon.set_title(APP_NAME)
+        self.tray_icon.set_tooltip_text(APP_NAME)
+        self.tray_icon.connect("activate", self.on_tray_activate)
+        self.tray_icon.connect("popup-menu", self.on_tray_popup)
+        self.tray_icon.set_visible(True)
 
         # Scrollable content
         self.main_scroll = Gtk.ScrolledWindow()
@@ -406,6 +428,14 @@ class SystemCare:
             self.antivirus_progress, False, False, 0
         )
 
+        self.antivirus_current_file = Gtk.Label(label="Ready to scan")
+        self.antivirus_current_file.set_xalign(0)
+        self.antivirus_current_file.set_ellipsize(3)
+        self.antivirus_current_file.get_style_context().add_class("muted")
+        antivirus_card.pack_start(
+            self.antivirus_current_file, False, False, 0
+        )
+
         antivirus_log_scroll = Gtk.ScrolledWindow()
         antivirus_log_scroll.set_min_content_height(120)
         antivirus_log_scroll.set_policy(
@@ -533,12 +563,43 @@ class SystemCare:
 
         # Footer
         footer = Gtk.Label(
-            label="Debian System Care 2.0"
+            label="Debian System Care " + APP_VERSION
         )
         footer.get_style_context().add_class("muted")
         content.pack_start(footer, False, False, 0)
 
         self.window.show_all()
+
+    def on_window_delete(self, window, event):
+        """Keep the application available in the panel when the window closes."""
+        if (getattr(self, "tray_icon", None)
+                and self.tray_icon.get_visible()
+                and self.tray_icon.is_embedded()):
+            self.window.hide()
+            return True
+        return False
+
+    def on_tray_activate(self, tray_icon):
+        if self.window.get_visible():
+            self.window.hide()
+        else:
+            self.show_window()
+
+    def on_tray_popup(self, tray_icon, button, activate_time):
+        menu = Gtk.Menu()
+        show_item = Gtk.MenuItem(label="Open Debian System Care")
+        show_item.connect("activate", lambda _item: self.show_window())
+        menu.append(show_item)
+        menu.append(Gtk.SeparatorMenuItem())
+        quit_item = Gtk.MenuItem(label="Quit")
+        quit_item.connect("activate", lambda _item: Gtk.main_quit())
+        menu.append(quit_item)
+        menu.show_all()
+        menu.popup(None, None, None, None, button, activate_time)
+
+    def show_window(self):
+        self.window.show_all()
+        self.window.present()
 
     # CSS styling
     def load_styles(self):
@@ -655,15 +716,13 @@ class SystemCare:
         dialog = Gtk.AboutDialog()
         dialog.set_transient_for(self.window)
         dialog.set_modal(True)
-        dialog.set_program_name("Debian System Care")
-        dialog.set_version("2.0")
+        dialog.set_program_name(APP_NAME)
+        dialog.set_version(APP_VERSION)
         dialog.set_comments(
             "System maintenance and update manager for Debian."
         )
-        dialog.set_website("https://www.debian.org/")
-        dialog.set_logo_icon_name(
-            "system-software-update"
-        )
+        dialog.set_website(GITHUB_URL)
+        dialog.set_logo_icon_name(APP_ICON_NAME)
         dialog.set_authors([
             "Debian System Care"
         ])
@@ -1341,15 +1400,34 @@ class SystemCare:
         scan_directory(
             directory,
             self.antivirus_log,
+            self.antivirus_progress_updated,
             self.antivirus_scan_finished
         )
+
+    def antivirus_progress_updated(self, processed, total, current_path, infected_count):
+        if total > 0:
+            fraction = min(processed / total, 1.0)
+            percent = int(fraction * 100)
+            self.antivirus_progress.set_fraction(fraction)
+            self.antivirus_progress.set_text(
+                f"{percent}%  ({processed:,} / {total:,} files)"
+            )
+        else:
+            self.antivirus_progress.pulse()
+            self.antivirus_progress.set_text(
+                f"Scanning... ({processed:,} files checked)"
+            )
+        self.antivirus_current_file.set_text(
+            "Current file: " + current_path
+        ) if hasattr(self, "antivirus_current_file") else None
+        return False
 
     def antivirus_log(self, message):
 
         buffer = self.antivirus_log_view.get_buffer()
         buffer.insert(
             buffer.get_end_iter(),
-            message + "\\n"
+            message + "\n"
         )
 
         return False
@@ -1370,13 +1448,13 @@ class SystemCare:
         self.antivirus_folder_button.set_sensitive(True)
         self.antivirus_stop_button.set_sensitive(False)
 
-        self.antivirus_progress.set_fraction(1.0)
-
         if return_code == 0:
+            self.antivirus_progress.set_fraction(1.0)
             self.antivirus_status.set_text(
                 "Antivirus: No threats found"
             )
-            self.antivirus_progress.set_text("Scan completed")
+            self.antivirus_progress.set_text("100% — Scan completed")
+            self.antivirus_current_file.set_text("Scan finished.")
             self.antivirus_log(
                 "Scan completed. No infected files found."
             )
@@ -1386,8 +1464,9 @@ class SystemCare:
                 "Antivirus: Threats detected!"
             )
             self.antivirus_progress.set_text(
-                str(infected_count) + " threat(s) found"
+                "Scan completed — " + str(infected_count) + " threat(s) found"
             )
+            self.antivirus_current_file.set_text("Scan finished.")
             self.antivirus_log(
                 "WARNING: Found " + str(infected_count) +
                 " infected file(s). No files were deleted."
@@ -1397,14 +1476,16 @@ class SystemCare:
             self.antivirus_status.set_text(
                 "Antivirus: Scan stopped"
             )
-            self.antivirus_progress.set_text("Stopped")
+            self.antivirus_progress.set_text("Stopped before completion")
+            self.antivirus_current_file.set_text("Scan interrupted.")
             self.antivirus_log("Scan was interrupted.")
 
         else:
             self.antivirus_status.set_text(
                 "Antivirus: Scan error"
             )
-            self.antivirus_progress.set_text("Error")
+            self.antivirus_progress.set_text("Scan error")
+            self.antivirus_current_file.set_text("Scan failed.")
             self.antivirus_log(
                 "ClamAV scan failed. Exit code: " +
                 str(return_code)

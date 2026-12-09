@@ -8,3 +8,4 @@ Icon=debian-system-care
 Terminal=false
 Categories=System;Settings;
 StartupNotify=true
+StartupWMClass=debian-system-care

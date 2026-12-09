@@ -4,3 +4,7 @@ __pycache__/
 *.before-*
 .DS_Store
 *.deb
+*.AppImage
+/dist/
+/build/AppDir/
+/build/tools/
